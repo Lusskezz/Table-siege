@@ -1,4 +1,4 @@
-import { lookAtPose, project, calibrateFromTaps, rayToPlane, defaultFocal } from '../js/calib.js';
+import { lookAtPose, project, calibrateFromTaps, cameraToWorld, rayToPlane, defaultFocal } from '../js/calib.js';
 const W = 0.6, D = 0.4, w = 1280, h = 720, f = defaultFocal(w, h), cx = w / 2, cy = h / 2;
 let fails = 0;
 const check = (name, cond, info) => { if (!cond) { fails++; console.log('FAIL', name, info); } else console.log('ok  ', name); };
@@ -15,5 +15,7 @@ for (const [cam, tgt] of [[[0.3, 0.45, 0.75], [0.3, 0, 0.2]], [[0.1, 0.3, 0.7], 
   check('3D point reprojects', Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.5, [p, q]);
   const hit = rayToPlane(pose, q[0], q[1], 0.05);
   check('ray->plane', Math.hypot(hit[0] - 0.2, hit[2] - 0.1) < 1e-3, hit);
+  const back = cameraToWorld(pose, q[0], q[1], q[2]);
+  check('camera->world', Math.hypot(back[0] - 0.2, back[1] - 0.05, back[2] - 0.1) < 1e-3, back);
 }
 process.exit(fails ? 1 : 0);

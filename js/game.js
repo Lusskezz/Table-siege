@@ -1,9 +1,16 @@
 import * as THREE from 'three';
-import { project, rayToPlane } from './calib.js';
+import { project, rayToPlane, cameraToWorld } from './calib.js';
 import { sfx } from './audio.js';
 
 const rand = (a, b) => a + Math.random() * (b - a);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const SWEEP_SPEED = 1.2;   // скорость ладони (в ширинах стола/с), с которой она сметает фигурки
+const SWEEP_HEIGHT = 0.15; // ладонь должна быть не выше этой доли ширины стола над столом
+function segDist(px, pz, ax, az, bx, bz) {
+  const dx = bx - ax, dz = bz - az, l2 = dx * dx + dz * dz;
+  const t = l2 > 1e-12 ? clamp(((px - ax) * dx + (pz - az) * dz) / l2, 0, 1) : 0;
+  return Math.hypot(px - ax - t * dx, pz - az - t * dz);
+}
 
 const MAT = {};
 function mat(color, opts = {}) {
@@ -108,11 +115,15 @@ export class Game {
     sun.position.set(-1, 2, 1); this.scene.add(sun);
     this.demo = demo;
     this.world = new THREE.Group(); this.scene.add(this.world);
+    // поправка на размер руки игрока (подстраивается сама при захватах и хлопках)
+    this.handK = +(localStorage.getItem('handK') || 0) || 1;
+    this.handKCal = !!localStorage.getItem('handK');
+    this.handHist = new Map();
   }
 
   setPose(pose, vw, vh) {
     this.pose = pose;
-    this.renderer.setSize(vw, vh, false);
+    if (this._vw !== vw || this._vh !== vh) { this.renderer.setSize(vw, vh, false); this._vw = vw; this._vh = vh; }
     const cam = this.camera;
     cam.fov = 2 * Math.atan(vh / 2 / pose.f) * 180 / Math.PI;
     cam.aspect = vw / vh;
@@ -271,11 +282,52 @@ export class Game {
     if (u.pos.y < 0.0005) u.pos.y = 0.0005;
   }
 
+  // ---------- глубина руки ----------
+  handDepth(h) { return clamp(this.pose.f * this.handK / h.pxPerM, 0.05, 5); }
+  calibrateHand(k) {
+    if (!isFinite(k)) return;
+    k = clamp(k, 0.6, 1.7);
+    this.handK = this.handKCal ? this.handK * 0.6 + k * 0.4 : k;
+    this.handKCal = true;
+    try { localStorage.setItem('handK', this.handK.toFixed(3)); } catch (e) { /* приватный режим */ }
+  }
+
+  // Смахивание: ладонь быстро идёт низко над столом — фигурки на её пути улетают
+  trackSweep(h, now) {
+    const S = this.S, pose = this.pose;
+    const P = cameraToWorld(pose, h.palmPx[0], h.palmPx[1], this.handDepth(h));
+    h.debug.heightCm = Math.round(P[1] * 100);
+    let hist = this.handHist.get(h.id);
+    if (!hist) this.handHist.set(h.id, hist = []);
+    hist.push([now, P]);
+    while (hist.length > 2 && now - hist[0][0] > 0.12) hist.shift();
+    h.sweeping = false;
+    if (hist.length < 2 || h.pinching) return;
+    const [t0, A] = hist[0], dt = Math.max(now - t0, 1 / 60);
+    const vx = (P[0] - A[0]) / dt, vz = (P[2] - A[2]) / dt, sp = Math.hypot(vx, vz);
+    h.debug.sweep = (sp / S).toFixed(1);
+    if (sp < S * SWEEP_SPEED || Math.abs(P[1]) > S * SWEEP_HEIGHT) return;
+    h.sweeping = true;
+    const prev = hist[hist.length - 2][1], R = S * 0.07;
+    let hit = 0;
+    for (const u of this.units) {
+      if (u.state !== 'walk' && u.state !== 'attack') continue;
+      if (now - (u.sweptT ?? -9) < 0.4) continue;
+      if (segDist(u.pos.x, u.pos.z, prev[0], prev[2], P[0], P[2]) > R + u.r) continue;
+      u.sweptT = now; hit++;
+      const k = Math.min(1.4, sp / S) / u.mass;
+      this.damage(u, 6, 'sweep');
+      this.launch(u, vx / sp * S * 1.6 * k + vx * 0.3, S * 0.5, vz / sp * S * 1.6 * k + vz * 0.3);
+    }
+    if (hit) sfx('whoosh');
+  }
+
   // ---------- ввод ----------
   handleInput(hands, events, now) {
     const S = this.S, pose = this.pose;
     const present = new Set(hands.map(h => h.id));
     for (const [hid, u] of this.held) if (!present.has(hid)) this.release(hid, u);
+    for (const hid of this.handHist.keys()) if (!present.has(hid)) this.handHist.delete(hid);
 
     for (const h of hands) {
       const [px, py] = h.pinchPx;
@@ -288,6 +340,7 @@ export class Game {
         continue;
       }
       if (this.state !== 'play') continue;
+      if (h.kind === 'hand' && h.pxPerM && h.palmPx && !this.held.has(h.id)) this.trackSweep(h, now);
       if (h.justPinched && !this.held.has(h.id)) {
         const radius = Math.max(h.scalePx * 0.5, 34);
         let best = null, bestD = radius;
@@ -299,15 +352,27 @@ export class Game {
         }
         if (best) {
           h.consumed = true; best.state = 'held'; best.hist = []; this.held.set(h.id, best);
+          best.holdMode = h.pxPerM ? '3d' : 'plane';
+          if (h.pxPerM) {
+            // фигурка стоит на столе — расстояние до неё известно, по нему уточняем размер руки
+            const head = project(pose, [best.pos.x, best.pos.y + best.H * 0.85, best.pos.z]);
+            if (head) this.calibrateHand(head[2] * h.pxPerM / pose.f);
+          }
           sfx('grab');
         }
       }
       const u = this.held.get(h.id);
       if (u) {
-        const p = rayToPlane(pose, px, py, this.HOLD_H);
+        const grip = u.H * 0.85; // держим за голову
+        let p;
+        if (u.holdMode === '3d' && h.pxPerM) {
+          // настоящая 3D-точка руки: поднёс к камере — фигурка ближе и крупнее
+          p = cameraToWorld(pose, px, py, this.handDepth(h));
+          if (p[1] < grip) p = rayToPlane(pose, px, py, grip) || p; // сквозь стол не проваливаемся
+        } else p = rayToPlane(pose, px, py, this.HOLD_H);
         if (p) {
-          u.pos.set(p[0], Math.max(0, this.HOLD_H - u.H), p[2]);
-          u.hist.push([now, p[0], p[2]]);
+          u.pos.set(p[0], Math.max(0, p[1] - grip), p[2]);
+          u.hist.push([now, u.pos.x, u.pos.y, u.pos.z]);
           while (u.hist.length > 2 && now - u.hist[0][0] > 0.12) u.hist.shift();
         }
         if (h.justReleased || !h.pinching) this.release(h.id, u, now);
@@ -316,7 +381,7 @@ export class Game {
 
     for (const ev of events) {
       if (this.state !== 'play') continue;
-      if (ev.type === 'slam') this.slam(ev.px);
+      if (ev.type === 'slam') this.slam(ev.px, ev.hand);
       if (ev.type === 'flick') this.flick(ev);
     }
   }
@@ -324,16 +389,19 @@ export class Game {
   release(hid, u) {
     this.held.delete(hid);
     if (u.state !== 'held') return;
-    let vx = 0, vz = 0;
+    let vx = 0, vy = 0, vz = 0;
     const H = u.hist || [];
     if (H.length >= 2) {
       const a = H[0], b = H[H.length - 1], dt = Math.max(b[0] - a[0], 1 / 60);
-      vx = (b[1] - a[1]) / dt; vz = (b[2] - a[2]) / dt;
+      vx = (b[1] - a[1]) / dt; vy = (b[2] - a[2]) / dt; vz = (b[3] - a[3]) / dt;
     }
-    const S = this.S, sp = Math.hypot(vx, vz), cap = S * 3 / u.mass;
-    if (sp > cap) { vx *= cap / sp; vz *= cap / sp; }
-    const fast = Math.hypot(vx, vz) > S * 0.6;
-    this.launch(u, vx, fast ? S * (0.5 + 0.3 * Math.hypot(vx, vz) / S) : 0, vz);
+    const S = this.S, cap = S * 3 / u.mass, sp = Math.hypot(vx, vy, vz);
+    if (sp > cap) { vx *= cap / sp; vy *= cap / sp; vz *= cap / sp; }
+    const hs = Math.hypot(vx, vz), fast = hs > S * 0.6;
+    // в 3D-режиме бросок идёт по реальному движению руки (можно и вверх, и вниз)
+    if (u.holdMode === '3d') vy += fast ? S * 0.25 : 0;
+    else vy = fast ? S * (0.5 + 0.3 * hs / S) : 0;
+    this.launch(u, vx, vy, vz);
     if (fast) sfx('whoosh');
   }
 
@@ -350,9 +418,13 @@ export class Game {
     sfx('slam');
   }
 
-  slam(px) {
+  slam(px, hand) {
     const p = rayToPlane(this.pose, px[0], px[1], 0);
     if (!p || !this.inside(p[0], p[2], -this.S * 0.05)) return;
+    if (hand?.pxPerM) { // ладонь лежит на столе — ещё одна точка для подстройки размера руки
+      const q = project(this.pose, [p[0], this.S * 0.03, p[2]]);
+      if (q) this.calibrateHand(q[2] * hand.pxPerM / this.pose.f);
+    }
     const S = this.S, c = new THREE.Vector3(p[0], 0, p[2]), R = S * 0.12;
     this.ring(c, R, 0xffe08a); this.dust(c, 8, R * 0.4);
     sfx('slam');

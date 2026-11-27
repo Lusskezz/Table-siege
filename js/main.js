@@ -1,6 +1,8 @@
 import { Game } from './game.js';
 import { HandInput, HAND_CONNECTIONS } from './hands.js';
-import { calibrateFromTaps, defaultFocal, lookAtPose } from './calib.js';
+import { calibrateFromTaps, defaultFocal, lookAtPose, project } from './calib.js';
+import { TableTracker, TRACK_CFG, buildPyramid } from './tracker.js';
+import { HandFlow } from './handflow.js';
 import { unlockAudio, setSound } from './audio.js';
 
 const $ = id => document.getElementById(id);
@@ -19,6 +21,12 @@ let pose = null;
 let fovFactor = +(localStorage.getItem('fov') || 1);
 let widthCm = +(localStorage.getItem('widthCm') || 60);
 let debugOn = false;
+// слежение за столом: можно двигать телефон
+let tracker = null, trackOn = localStorage.getItem('track') !== '0';
+let lastTrackTime = -1, lostFrames = 0, trackStatus = '—';
+const handFlow = new HandFlow();
+const tcan = document.createElement('canvas');
+const tctx = tcan.getContext('2d', { willReadFrequently: true });
 
 // ---------- раскладка: кадр «cover» на весь экран ----------
 function layout() {
@@ -110,6 +118,7 @@ function startGame() {
   if (!game) game = new Game(gl, demo);
   game.setPose(pose, vw, vh);
   game.reset();
+  if (!demo) { tracker = new TableTracker(vw, vh); tracker.reset(pose); lostFrames = 0; }
   $('hud').hidden = false; $('over').hidden = true;
 }
 
@@ -143,14 +152,31 @@ $('bSettings').onclick = () => {
   $('sWidth').value = widthCm; $('sFov').value = fovFactor; $('sFovVal').textContent = fovFactor.toFixed(2);
   $('settings').hidden = false;
 };
+// пересчёт позы с новыми настройками — от текущего положения углов (телефон мог сдвинуться после разметки)
+function currentCorners() {
+  if (!pose) return taps;
+  const c = [[0, 0, 0], [pose.W, 0, 0], [pose.W, 0, pose.D], [0, 0, pose.D]].map(p => project(pose, p));
+  return c.every(Boolean) ? c.map(p => p.slice(0, 2)) : taps;
+}
+function reposeFromSettings() {
+  if (demo) return;
+  taps = currentCorners();
+  if (computePose()) { game.setPose(pose, vw, vh); tracker?.reset(pose); }
+}
 $('sFov').oninput = () => {
   fovFactor = +$('sFov').value; $('sFovVal').textContent = fovFactor.toFixed(2);
   localStorage.setItem('fov', fovFactor);
-  if (!demo && computePose()) game.setPose(pose, vw, vh);
+  reposeFromSettings();
 };
 $('sWidth').onchange = () => {
   widthCm = Math.max(20, +$('sWidth').value || 60); localStorage.setItem('widthCm', widthCm);
-  if (!demo && computePose()) game.setPose(pose, vw, vh);
+  reposeFromSettings();
+};
+$('sTrack').checked = trackOn;
+$('sTrack').onchange = () => {
+  trackOn = $('sTrack').checked; localStorage.setItem('track', trackOn ? '1' : '0');
+  if (trackOn && pose) tracker?.reset(pose);
+  lostFrames = 0;
 };
 $('sDebug').onchange = () => { debugOn = $('sDebug').checked; $('debug').hidden = !debugOn; };
 $('sSound').onchange = () => setSound($('sSound').checked);
@@ -170,6 +196,44 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && mode !== 'start' && !demo) keepAwake(); });
 
+// ---------- слежение за столом ----------
+// уменьшенный серый кадр — общий для слежения за столом и ведения руки
+const small = () => { const sc = TRACK_CFG.long / Math.max(vw, vh); return { sc, w: Math.round(vw * sc), h: Math.round(vh * sc) }; };
+function grabGray() {
+  const { w, h } = small();
+  if (tcan.width !== w || tcan.height !== h) { tcan.width = w; tcan.height = h; }
+  tctx.drawImage(video, 0, 0, w, h);
+  const d = tctx.getImageData(0, 0, w, h).data;
+  const g = new Float32Array(w * h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 0.299 + d[j + 1] * 0.587 + d[j + 2] * 0.114) / 255;
+  return g;
+}
+// Руки и предплечья двигаются сами по себе — точки на них для слежения не годятся
+function handMask(list) {
+  const boxes = [];
+  for (const h of list) {
+    if (h.kind !== 'hand' || !h.lm) continue;
+    const L = h.lm, arm = [L[0][0] + (L[0][0] - L[9][0]) * 3, L[0][1] + (L[0][1] - L[9][1]) * 3];
+    let x0 = arm[0], y0 = arm[1], x1 = arm[0], y1 = arm[1];
+    for (const p of L) { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
+    const m = h.scalePx * 0.4;
+    boxes.push([x0 - m, y0 - m, x1 + m, y1 + m]);
+  }
+  return (x, y) => !boxes.some(b => x > b[0] && x < b[2] && y > b[1] && y < b[3]);
+}
+function processFrame(list, now) {
+  if (mode !== 'game' || demo || video.readyState < 2 || video.currentTime === lastTrackTime) return;
+  lastTrackTime = video.currentTime;
+  const { sc, w, h } = small();
+  const pyr = buildPyramid(grabGray(), w, h, TRACK_CFG.levels);
+  handFlow.update(hands.tracks, pyr, sc, now);
+  if (!trackOn || !tracker) return;
+  const res = tracker.updatePyramid(pyr, handMask(list));
+  trackStatus = res.status;
+  if (res.pose) { pose = res.pose; game.setPose(pose, vw, vh); lostFrames = 0; }
+  else if (res.status === 'lost') lostFrames++;
+}
+
 // ---------- отрисовка рук и разметки ----------
 function drawOverlay(list) {
   octx.clearRect(0, 0, overlay.width, overlay.height);
@@ -186,10 +250,15 @@ function drawOverlay(list) {
       octx.fillText(i + 1, p[0], p[1]);
     });
   }
+  if (debugOn && tracker && mode === 'game' && !demo) {
+    octx.fillStyle = trackStatus === 'ok' ? 'rgba(80,255,120,0.9)' : 'rgba(255,80,80,0.9)';
+    for (const p of tracker.pts) octx.fillRect(p.x / tracker.sc - 2, p.y / tracker.sc - 2, 4, 4);
+  }
   const held = game && mode === 'game' ? game.heldIds() : new Set();
   for (const h of list) {
     const holding = held.has(h.id);
-    const col = holding ? '255,160,60' : h.pinching ? '255,220,90' : h.open ? '150,255,170' : '120,220,255';
+    const col = holding ? '255,160,60' : h.sweeping ? '210,140,255' : h.pinching ? '255,220,90' : h.open ? '150,255,170' : '120,220,255';
+    octx.globalAlpha = h.ghost ? 0.45 : 1;
     if (h.kind === 'hand' && h.lm) {
       const L = h.lm, w = h.scalePx;
       octx.lineCap = 'round'; octx.lineJoin = 'round';
@@ -200,6 +269,11 @@ function drawOverlay(list) {
       octx.strokeStyle = 'rgba(' + col + ',0.9)'; octx.lineWidth = Math.max(2, w * 0.035);
       octx.beginPath(); for (const [a, b] of HAND_CONNECTIONS) { octx.moveTo(...L[a]); octx.lineTo(...L[b]); } octx.stroke();
       for (const i of [4, 8, 12, 16, 20]) { octx.beginPath(); octx.arc(L[i][0], L[i][1], Math.max(3, w * 0.06), 0, Math.PI * 2); octx.fillStyle = 'rgba(' + col + ',0.95)'; octx.fill(); }
+    }
+    if (debugOn && h.flowActive && h.flowPts) {
+      const s = small().sc;
+      octx.fillStyle = 'rgba(255,80,255,0.9)';
+      for (const p of h.flowPts) octx.fillRect(p[0] / s - 2, p[1] / s - 2, 4, 4);
     }
     if (mode === 'game' && (h.kind === 'pointer' || h.pinching)) {
       octx.beginPath(); octx.arc(h.pinchPx[0], h.pinchPx[1], h.pinching ? 14 : 18, 0, Math.PI * 2);
@@ -215,7 +289,9 @@ function updateHud() {
   $('hWave').textContent = 'Волна ' + game.wave;
   $('hHp').style.width = Math.max(0, game.baseHp / game.baseMax * 100) + '%';
   $('hGold').textContent = game.gold; $('hKills').textContent = game.kills;
-  $('message').textContent = game.message || '';
+  $('message').textContent = (!demo && trackOn && lostFrames > 15)
+    ? 'Потерял игровую зону — верни телефон, как было, или ⚙ → «Разметить заново»'
+    : game.message || '';
   if (game.state === 'over' && $('over').hidden) {
     $('over').hidden = false;
     $('overText').textContent = 'Продержался ' + game.wave + ' волн(ы), врагов повержено: ' + game.kills + ', крестьян спасено: ' + game.gold + '.';
@@ -225,8 +301,10 @@ function updateHud() {
 function updateDebug(list) {
   if (!debugOn) return;
   const lines = ['fps ' + fps.toFixed(0) + '  руки: ' + (hands.delegate || '—') + ' ' + hands.detectMs.toFixed(1) + ' мс', 'кадр ' + vw + '×' + vh];
+  if (game) lines.push('поправка руки k=' + game.handK.toFixed(2) + (game.handKCal ? '' : ' (ещё не подстроена — схвати фигурку)'));
+  if (tracker && !demo) lines.push('слежение: ' + (trackOn ? trackStatus : 'выкл') + ', точек ' + (tracker.stats.tracked ?? 0) + '/' + (tracker.stats.total ?? 0) + ', совпало ' + (tracker.stats.inliers ?? 0) + (trackStatus === 'lost' ? ' (' + tracker.stats.reason + ')' : ''));
   if (pose) lines.push('стол ' + (pose.W * 100).toFixed(0) + '×' + (pose.D * 100).toFixed(0) + ' см, перекос ' + pose.ortho.toFixed(2) + ', камера на высоте ' + (pose.C[1] * 100).toFixed(0) + ' см');
-  for (const h of list) if (h.kind === 'hand') lines.push(h.id + ': щипок ' + h.debug.pinchMm + ' мм ' + (h.pinching ? '[ЩИПОК]' : '') + ' ладонь ' + (h.open ? 'открыта' : 'нет') + ' скорость ' + h.debug.palmSpeed + ' замах ' + h.debug.maxDown);
+  for (const h of list) if (h.kind === 'hand') lines.push(h.id + ': щипок ' + h.debug.pinchMm + ' мм ' + (h.pinching ? '[ЩИПОК]' : '') + ' ладонь ' + (h.open ? 'открыта' : 'нет') + ' скорость ' + h.debug.palmSpeed + ' замах ' + h.debug.maxDown + ' | высота ' + (h.debug.heightCm ?? '—') + ' см, смах ' + (h.debug.sweep ?? '—') + (h.sweeping ? ' [СМАХ]' : '') + (h.ghost ? (h.flowActive ? ' (ведём по пикселям, ' + h.debug.flow + ' точек)' : ' (по инерции)') : ''));
   $('debug').textContent = lines.join('\n');
 }
 
@@ -241,11 +319,13 @@ function frame(tms) {
   }
   const list = hands.update(demo ? null : video, now);
   const events = hands.takeEvents();
+  processFrame(list, now);
   if (mode === 'game' && game) { game.update(dt, now, list, events); game.render(); }
   drawOverlay(list);
+  octx.globalAlpha = 1;
   updateHud(); updateDebug(list);
   requestAnimationFrame(frame);
 }
 layout();
 requestAnimationFrame(frame);
-window.__dbg = { get game() { return game; }, hands };
+window.__dbg = { get game() { return game; }, get tracker() { return tracker; }, hands };

@@ -3,7 +3,7 @@
 // z=0 — дальний край, z=D — ближний (сторона игрока).
 // Камера (как в OpenCV): x вправо, y вниз, z вперёд. Xc = R·Xw + t.
 
-function solveLinear(A, b) {
+export function solveLinear(A, b) {
   const n = b.length;
   const M = A.map((row, i) => [...row, b[i]]);
   for (let c = 0; c < n; c++) {
@@ -121,6 +121,36 @@ export function rayToPlane(pose, px, py, h = 0) {
   const k = (h - C[1]) / d[1];
   if (k <= 0) return null;
   return [C[0] + d[0] * k, h, C[2] + d[2] * k];
+}
+
+// Поза камеры по гомографии «стол (x,z в метрах) -> пиксели» при известных размерах стола (для слежения)
+export function poseFromHomography(H, f, cx, cy, W, D) {
+  const col = j => [(H[0][j] - cx * H[2][j]) / f, (H[1][j] - cy * H[2][j]) / f, H[2][j]];
+  let m1 = col(0), m2 = col(1), m3 = col(2);
+  if (m3[2] < 0) { m1 = scale(m1, -1); m2 = scale(m2, -1); m3 = scale(m3, -1); }
+  const s = Math.sqrt(len(m1) * len(m2));
+  if (!(s > 0)) return null;
+  const t = scale(m3, 1 / s);
+  const xw = norm(m1), zRaw = norm(m2);
+  const yw = norm(cross(zRaw, xw));
+  const zw = cross(xw, yw);
+  if (dot(yw, t) > 0) return null;
+  const R = [[xw[0], yw[0], zw[0]], [xw[1], yw[1], zw[1]], [xw[2], yw[2], zw[2]]];
+  return makePose(R, t, f, cx, cy, W, D, dot(xw, zRaw));
+}
+
+// Гомография «стол -> пиксели» из позы
+export function tableHomography(pose) {
+  const { W, D } = pose;
+  const tc = [[0, 0], [W, 0], [W, D], [0, D]];
+  return solveHomography(tc, tc.map(([x, z]) => project(pose, [x, 0, z]).slice(0, 2)));
+}
+
+// Пиксель + глубина вдоль оси камеры (м) -> точка в мире
+export function cameraToWorld(pose, px, py, Z) {
+  const { Rt, t, f, cx, cy } = pose;
+  const c = [(px - cx) / f * Z - t[0], (py - cy) / f * Z - t[1], Z - t[2]];
+  return [dot(Rt[0], c), dot(Rt[1], c), dot(Rt[2], c)];
 }
 
 // Фокус по умолчанию: основная камера iPhone ≈ 26 мм экв. → горизонтальный FOV ≈ 67° по длинной стороне

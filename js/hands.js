@@ -14,7 +14,8 @@ export const CFG = {
   slamFast: 4.0,       // скорость ладони (в «ладонях»/с), чтобы считалось замахом
   slamStop: 1.6,       // скорость, ниже которой считаем, что ладонь остановилась
   slamCooldown: 0.7,
-  lostGrace: 0.3,      // с — сколько держим руку после потери трекинга
+  lostGrace: 0.3,      // с — сколько держим руку после потери трекинга (по инерции)
+  flowGrace: 1.2,      // с — сколько держим руку, если её удаётся вести оптическим потоком (handflow.js)
 };
 
 export const HAND_CONNECTIONS = [
@@ -62,7 +63,8 @@ export class HandInput {
     const opts = delegate => ({
       baseOptions: { modelAssetPath: MODEL, delegate },
       runningMode: 'VIDEO', numHands: 2,
-      minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+      // пониже пороги удержания, чтобы руку не теряли при повороте ребром
+      minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.3, minTrackingConfidence: 0.3,
     });
     try {
       this.landmarker = await vision.HandLandmarker.createFromOptions(fileset, opts('GPU'));
@@ -87,6 +89,19 @@ export class HandInput {
       this.detectMs = this.detectMs * 0.9 + (performance.now() - t0) * 0.1;
       this.ingest(res, video.videoWidth, video.videoHeight, now);
     }
+    // рука пропала на мгновение (например, повернули ребром) — ведём её дальше по инерции
+    for (const tr of this.tracks) {
+      const age = now - tr.lastSeen;
+      if (age > 0.04 && tr.palmVel && tr.lm && !tr.flowActive) {
+        const dt = now - (tr.lastStep ?? now), k = Math.max(0, 1 - age / CFG.lostGrace) * dt;
+        const dx = tr.palmVel[0] * k, dy = tr.palmVel[1] * k;
+        tr.lm = tr.lm.map(p => [p[0] + dx, p[1] + dy]);
+        tr.pinchPx = [tr.pinchPx[0] + dx, tr.pinchPx[1] + dy];
+        tr.palmPx = [tr.palmPx[0] + dx, tr.palmPx[1] + dy];
+        tr.ghost = true;
+      }
+      tr.lastStep = now;
+    }
     // потерянные руки: отпускаем после паузы
     for (const tr of this.tracks) {
       tr.justPinched = false;
@@ -95,7 +110,7 @@ export class HandInput {
       if (tr._jr) { tr.justReleased = true; tr._jr = false; }
     }
     this.tracks = this.tracks.filter(tr => {
-      if (now - tr.lastSeen < CFG.lostGrace) return true;
+      if (now - tr.lastSeen < (tr.flowActive ? CFG.flowGrace : CFG.lostGrace)) return true;
       if (tr.pinching) { tr.pinching = false; tr.justReleased = true; this.lostReleased = tr; }
       return false;
     });
@@ -130,8 +145,20 @@ export class HandInput {
   updateTrack(tr, det, now) {
     const a = 0.55; // сглаживание
     tr.lm = tr.lm && now - tr.lastSeen < 0.2 ? det.px.map((p, i) => [tr.lm[i][0] + (p[0] - tr.lm[i][0]) * a, tr.lm[i][1] + (p[1] - tr.lm[i][1]) * a]) : det.px;
-    tr.lastSeen = now;
+    tr.lastSeen = now; tr.ghost = false;
     const L = tr.lm, W = det.world;
+    // масштаб «пикселей на метр» руки: отношение разброса точек на картинке к разбросу 3D-точек (в метрах).
+    // Учитывает поворот руки, потому что 3D-точки повёрнуты так же. Глубина = f·k / pxPerM (k — поправка на размер руки).
+    if (W) {
+      let ix = 0, iy = 0, wx = 0, wy = 0;
+      for (let i = 0; i < 21; i++) { ix += det.px[i][0] / 21; iy += det.px[i][1] / 21; wx += W[i].x / 21; wy += W[i].y / 21; }
+      let num = 0, den = 0;
+      for (let i = 0; i < 21; i++) {
+        num += (det.px[i][0] - ix) ** 2 + (det.px[i][1] - iy) ** 2;
+        den += (W[i].x - wx) ** 2 + (W[i].y - wy) ** 2;
+      }
+      if (den > 1e-8) { const s = Math.sqrt(num / den); tr.pxPerM = tr.pxPerM ? tr.pxPerM + (s - tr.pxPerM) * 0.35 : s; }
+    }
     tr.scalePx = Math.max(d2(L[0], L[9]), d2(L[0], L[5]), d2(L[5], L[17]) * 1.5, 20);
 
     // --- щипок (по 3D-точкам в метрах — не зависит от наклона руки)
@@ -176,6 +203,8 @@ export class HandInput {
     if (H.length >= 2) {
       const p = H[H.length - 2], dt = Math.max(now - p[0], 1 / 120);
       speed = Math.hypot(pc[0] - p[1], pc[1] - p[2]) / dt / tr.scalePx;
+      const v = [(pc[0] - p[1]) / dt, (pc[1] - p[2]) / dt];
+      tr.palmVel = tr.palmVel ? [tr.palmVel[0] * 0.5 + v[0] * 0.5, tr.palmVel[1] * 0.5 + v[1] * 0.5] : v;
       for (let i = 1; i < H.length - 1; i++) {
         const q = H[i - 1], r = H[i], dtq = Math.max(r[0] - q[0], 1 / 120);
         const vx = (r[1] - q[1]) / dtq / tr.scalePx, vy = (r[2] - q[2]) / dtq / tr.scalePx;
