@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111">
+<link rel="icon" href="data:,">
+<title>Настольная осада</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }</script>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="overlay"></canvas>
+</div>
+
+<div id="hud" hidden>
+  <div class="row">
+    <span id="hWave">Волна 0</span>
+    <div class="bar"><div id="hHp"></div></div>
+    <span>🪙 <b id="hGold">0</b></span>
+    <span>⚔️ <b id="hKills">0</b></span>
+    <button id="bSettings" class="icon">⚙</button>
+  </div>
+</div>
+<div id="message"></div>
+
+<div id="start" class="panel">
+  <h1>Настольная осада</h1>
+  <p>Защищай свой замок прямо на столе — руками.</p>
+  <ol>
+    <li>Поставь телефон <b>горизонтально</b> на подставку (стопка книг, стакан), камерой на стол — сверху-спереди. Стол должен быть виден целиком, а руки — свободны.</li>
+    <li>Отметь пальцем на экране 4 угла игровой зоны.</li>
+    <li>Играй руками над столом.</li>
+  </ol>
+  <div class="gestures">
+    <div>🤏 <b>Щипок</b> над фигуркой — схватить</div>
+    <div>💨 <b>Разжать в движении</b> — бросить (за край стола — враг упал)</div>
+    <div>👆 <b>Щелчок</b> — из щипка резко выпрями указательный рядом с врагом</div>
+    <div>✋ <b>Хлопок</b> открытой ладонью по столу — удар по площади</div>
+  </div>
+  <button id="bCamera" class="big">Играть с камерой</button>
+  <button id="bDemo">Демо без камеры (мышь / палец)</button>
+  <div id="status"></div>
+</div>
+
+<div id="calib" class="bottom" hidden>
+  <div id="calibText">Коснись 4 углов игровой зоны на столе</div>
+  <label>Ширина зоны: <input id="iWidth" type="number" min="20" max="300" value="60"> см</label>
+  <div class="btns">
+    <button id="bCalibReset">Сбросить</button>
+    <button id="bCalibLast" hidden>Прошлая разметка</button>
+    <button id="bCalibDone" class="big" disabled>Готово</button>
+  </div>
+</div>
+
+<div id="settings" class="panel" hidden>
+  <h2>Настройки</h2>
+  <label>Ширина зоны, см <input id="sWidth" type="number" min="20" max="300"></label>
+  <label>Угол обзора камеры <input id="sFov" type="range" min="0.6" max="1.4" step="0.01" value="1"> <span id="sFovVal">1.00</span></label>
+  <p class="hint">Если фигурки выглядят «заваленными» или замок кривой — подвигай угол обзора. Изменения перезапускают партию.</p>
+  <label><input id="sDebug" type="checkbox"> Отладка жестов</label>
+  <label><input id="sSound" type="checkbox" checked> Звук</label>
+  <div class="btns">
+    <button id="bRecalib">Разметить стол заново</button>
+    <button id="bRestart">Начать заново</button>
+    <button id="bClose" class="big">Закрыть</button>
+  </div>
+</div>
+
+<div id="over" class="panel" hidden>
+  <h1>Замок пал!</h1>
+  <p id="overText"></p>
+  <button id="bAgain" class="big">Ещё раз</button>
+</div>
+
+<pre id="debug" hidden></pre>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
